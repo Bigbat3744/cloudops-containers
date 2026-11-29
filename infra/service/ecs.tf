@@ -49,6 +49,7 @@ resource "aws_ecs_service" "app" {
   desired_count                     = var.desired_count
   launch_type                        = "FARGATE"
   health_check_grace_period_seconds = 30
+  wait_for_steady_state = true
 
   network_configuration {
     subnets          = data.aws_subnets.default.ids

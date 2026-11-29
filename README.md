@@ -67,21 +67,30 @@ docker buildx build \
   --platform linux/arm64 \
   --provenance=false \
   --sbom=false \
-  -t $REPO_URL:0.1.1 \
-  --push .
+  -t $REPO_URL:0.1.2 \
+  --pull --push .
 ```
 
 `--provenance=false --sbom=false` makes Buildx push a single image manifest instead of an OCI image index, which ECR basic scanning needs. See troubleshooting #5 below.
 
-### Vulnerability scan results (0.1.1)
+### Vulnerability scan and triage
 
-| Critical | High | Medium | Undefined |
-|---|---|---|---|
-| 0 | 0 | 1 | 1 |
+| Tag | Critical | High | Medium | Undefined |
+|---|---|---|---|---|
+| 0.1.1 | 0 | 0 | 1 | 1 |
+| 0.1.2 | 0 | 0 | 1 | 0 |
 
-Triage:
-- `CVE-XXXX-XXXXX` in `PACKAGE` (medium): base image OS package. *Decision:* ...
-- `CVE-XXXX-XXXXX` in `PACKAGE` (undefined, not yet scored): base image OS package. *Decision:* ...
+Both findings are in base image OS packages (Debian trixie), not in the app's Python libraries.
+
+| CVE | Package | Severity | What it is | Decision |
+|---|---|---|---|---|
+| CVE-2026-124851 | `libzstd` 1.5.7+dfsg-1 | Undefined (published 24 Nov 2026, not yet scored) | Information disclosure: crafted compressed data can leak an internal buffer through decompressed output | **Fixed.** Debian released a patched package (`1.5.7+dfsg-1+deb13u1`, DSA-6657-1). I rebuilt the image as `0.1.2` to pick it up and confirmed the new version with `dpkg -s libzstd1` |
+| CVE-2026-91094 | `dpkg` 1.22.22 | Medium | Directory traversal when unpacking Debian 3.0 (quilt) *source* packages | **Accepted risk.** Debian marks it as a minor issue for trixie, with no security update planned. The container never unpacks source packages, so the vulnerable code path isn't reachable. I'll recheck on each rebuild |
+
+How I triage scan findings:
+1. Is the package in the OS or in the app's dependencies?
+2. Is there a fixed version for this OS release? If so, rebuild or patch.
+3. If not, is the vulnerable code path reachable in this container? Document the decision either way.
 
 ## Security choices
 

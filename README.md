@@ -1,6 +1,19 @@
 # cloudops-containers
 
-A small Python (FastAPI) service, containerised with Docker. It is the base image for deploying to **Amazon ECS Fargate** and **Kubernetes** later in this project.
+A small Python (FastAPI) service, containerised with Docker, stored in **Amazon ECR** and deployed to **Amazon ECS Fargate** behind an Application Load Balancer. All AWS infrastructure is defined in Terraform.
+
+```
+          my IP only (port 80)
+ Browser ─────────────────────▶ Application Load Balancer  (2 Availability Zones)
+                                        │  port 8000, ALB security group only
+                                        ▼
+                          ┌──────── ECS Fargate service ────────┐
+                          │  task (ARM64)        task (ARM64)   │  desired count 2
+                          └──────────────┬──────────────────────┘
+                                         │ pull image / send logs (HTTPS)
+                                         ▼
+                              Amazon ECR        CloudWatch Logs
+```
 
 | Endpoint | Returns |
 |---|---|
@@ -84,7 +97,7 @@ Both findings are in base image OS packages (Debian trixie), not in the app's Py
 
 | CVE | Package | Severity | What it is | Decision |
 |---|---|---|---|---|
-| CVE-2026-124851 | `libzstd` 1.5.7+dfsg-1 | Undefined (published 24 Nov 2026, not yet scored) | Information disclosure: crafted compressed data can leak an internal buffer through decompressed output | **Fixed.** Debian released a patched package (`1.5.7+dfsg-1+deb13u1`, DSA-6657-1). I rebuilt the image as `0.1.2` to pick it up and confirmed the new version with `dpkg -s libzstd1` |
+| CVE-2026-124851 | `libzstd` 1.5.7+dfsg-1 | Undefined (published 24 Nov 2026, not yet scored) | Information disclosure: crafted compressed data can leak an internal buffer through decompressed output | **Fixed.** Debian released a patched package (`1.5.7+dfsg-1+deb13u1`, DSA-6657-1). I added `apt-get upgrade` to the Dockerfile so every build installs pending OS security updates, rebuilt as `0.1.2` and confirmed the patched version with `dpkg -s libzstd1` |
 | CVE-2026-91094 | `dpkg` 1.22.22 | Medium | Directory traversal when unpacking Debian 3.0 (quilt) *source* packages | **Accepted risk.** Debian marks it as a minor issue for trixie, with no security update planned. The container never unpacks source packages, so the vulnerable code path isn't reachable. I'll recheck on each rebuild |
 
 How I triage scan findings:
@@ -92,8 +105,66 @@ How I triage scan findings:
 2. Is there a fixed version for this OS release? If so, rebuild or patch.
 3. If not, is the vulnerable code path reachable in this container? Document the decision either way.
 
+## Deployment (Amazon ECS Fargate)
+
+The service lives in its own Terraform stack, [`infra/service/`](infra/service/), with a separate state file. I can destroy the service to save money without touching the registry or its images.
+
+| Component | Choice | Why |
+|---|---|---|
+| Compute | ECS Fargate, `ARM64`, 0.25 vCPU / 512 MB | No servers to manage. Graviton costs less, and matches the image built on Apple Silicon |
+| Scaling | 2 tasks | If one task stops, the other keeps serving while ECS replaces it |
+| Load balancer | Application Load Balancer across 2 Availability Zones | Spreads traffic across tasks and only routes to tasks that pass `/health` |
+| Target type | `ip` | Each Fargate task has its own network interface, so the ALB targets task IPs |
+| Deployments | Circuit breaker with rollback, `wait_for_steady_state` | A release that keeps failing rolls back automatically, and `terraform apply` fails instead of reporting success |
+| Logs | CloudWatch Logs, 7-day retention | Central logs from every task, without paying to keep them forever |
+| IAM | Task execution role only, no task role | ECS needs to pull the image and write logs. The app calls no AWS APIs, so it gets no AWS permissions |
+
+### Network security
+
+- The ALB accepts HTTP **only from my IP address** (`allowed_cidr`, kept in a gitignored `terraform.tfvars`).
+- Tasks accept traffic on port 8000 **only from the ALB's security group**, so nothing can reach a task directly.
+- Tasks can only make outbound HTTPS calls, to pull images and send logs.
+- The container runs with a **read-only root filesystem**.
+
+**Lab trade-off:** tasks run in the default VPC's public subnets with public IPs, so they can reach ECR without a NAT gateway, which costs about £25 a month. The security groups still block all direct inbound traffic. In production I'd use private subnets with a NAT gateway or VPC endpoints for ECR, S3 and CloudWatch, and put HTTPS on the listener with an ACM certificate.
+
+### Deploy and test
+
+```bash
+cd infra/service
+echo 'allowed_cidr = "'$(curl -s https://checkip.amazonaws.com)'/32"' > terraform.tfvars
+terraform init -backend-config=backend.hcl
+terraform plan
+terraform apply
+
+# Wait for 2 healthy targets
+aws elbv2 describe-target-health --target-group-arn $(terraform output -raw target_group_arn) \
+  --query 'TargetHealthDescriptions[].[Target.Id,TargetHealth.State]' --output table
+
+# The "host" field alternates between the 2 tasks
+URL=$(terraform output -raw url)
+for i in 1 2 3 4 5 6; do curl -s $URL/; echo; done
+
+aws logs tail /ecs/cloudops-containers --since 10m
+
+terraform destroy   # the ALB costs money every hour, so destroy after testing
+```
+
+**Cost:** about 5p an hour while running (the ALB plus 2 small ARM tasks).
+
+### Expected failure behaviour
+
+| Failure | What ECS and the ALB should do | Load balancer error if it goes wrong |
+|---|---|---|
+| A task stops | ECS starts a replacement to get back to 2. The ALB sends traffic to the healthy task meanwhile | none |
+| A bad image tag is deployed | New tasks fail with `CannotPullContainerError`, old tasks keep serving, and the circuit breaker rolls back | none |
+| Security group blocks ALB to task traffic | Health checks time out (`Target.Timeout`) | **504** Gateway Timeout |
+| No healthy tasks | Nothing to route to | **503** Service Unavailable |
+| App returns an invalid response | | **502** Bad Gateway |
+
 ## Security choices
 
+- **OS security updates.** The Dockerfile runs `apt-get upgrade` and then removes the package lists, so each build includes patched base packages without growing the image.
 - **Non-root user.** The app runs as `appuser` (UID 10001), so a compromised process doesn't have root inside the container.
 - **Slim base image.** `python:3.12-slim` ships fewer packages, so there's less to patch and a smaller attack surface.
 - **Health check.** Docker checks `/health` every 30 seconds, so it reports whether the app actually responds, not just whether the process is alive. ECS and Kubernetes use the same idea.
@@ -103,7 +174,7 @@ How I triage scan findings:
 
 ## Troubleshooting
 
-I broke the container on purpose in three ways to practise diagnosing common faults.
+Numbers 1 to 4 are faults I caused on purpose to practise diagnosing them. Numbers 5 to 7 are real problems I hit while deploying.
 
 ### 1. Wrong port mapping
 
@@ -135,9 +206,22 @@ I broke the container on purpose in three ways to practise diagnosing common fau
 - **Cause:** By default, Docker Buildx attaches a provenance attestation, a record of how the image was built. That wraps the image in an OCI image index. ECR basic scanning only supports single image manifests, not indexes.
 - **Fix:** Rebuilt with `--platform linux/arm64 --provenance=false --sbom=false` and pushed it as `0.1.1`. I confirmed the media type changed to `application/vnd.oci.image.manifest.v1+json` with `docker buildx imagetools inspect` and `aws ecr describe-images`, then scanned the new tag successfully.
 
+### 6. Terraform deployed to the wrong region
+
+- **Symptom:** `terraform plan` in `infra/service` failed with `reading ECR Repository (cloudops-containers): couldn't find resource`, even though the repository existed.
+- **Cause:** The new stack had no `versions.tf`, so there was no `provider "aws"` block with a region. Terraform quietly fell back to my AWS CLI default (`eu-west-1`) and looked for the repository in Ireland, but it's in London (`eu-west-2`). The same missing file also meant there was no S3 backend, so state was being kept locally.
+- **Fix:** Added `versions.tf` with `region = var.region` and `backend "s3" {}`, then ran `terraform init -backend-config=backend.hcl -migrate-state`. Lessons: every Terraform folder is a separate stack that inherits nothing from its parent, and the region should always be set in code, never taken from whoever's machine runs it. The provider region (where resources go) and the backend region (where state is stored) are separate settings.
+
+### 7. Load balancer needs two Availability Zones
+
+- **Symptom:** `terraform apply` failed creating the ALB: `ValidationError: At least two subnets in two different Availability Zones must be specified`.
+- **Cause:** The subnet lookup (`aws_subnets` filtered on `default-for-az = true`) found fewer than two subnets, because default subnets had been removed from this account's default VPC. An ALB must span at least two AZs, so that it survives an AZ failure.
+- **Fix:** Checked what the lookup returned with `terraform console` and listed the VPC's subnets with `aws ec2 describe-subnets`. Then I recreated the missing default subnets with `aws ec2 create-default-subnet --availability-zone <az>` in two AZs and re-ran `terraform apply`. Terraform carried on from where it stopped, because the resources created so far were already in state.
+
 ## What's next
 
 - [x] Push the image to Amazon ECR with Terraform (scan on push)
-- [ ] Deploy to ECS Fargate (ARM64), with 2 tasks behind an Application Load Balancer and logs in CloudWatch
+- [x] Deploy to ECS Fargate (ARM64), with 2 tasks behind an Application Load Balancer and logs in CloudWatch
+- [ ] Run the failure tests live: stop a task, deploy a bad tag, block the security group
 - [ ] GitHub Actions: run tests, build, scan the image with Trivy, and push to ECR using OIDC
 - [ ] Run on Kubernetes locally with kind: Deployment, Service, probes and a rolling update

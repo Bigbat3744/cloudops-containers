@@ -1,6 +1,6 @@
 # cloudops-containers
 
-A small Python (FastAPI) service, containerised with Docker, stored in **Amazon ECR** and deployed to **Amazon ECS Fargate** behind an Application Load Balancer. All AWS infrastructure is defined in Terraform.
+A small Python (FastAPI) service, containerised with Docker, stored in **Amazon ECR** and deployed to **Amazon ECS Fargate** behind an Application Load Balancer. All AWS infrastructure is defined in Terraform. GitHub Actions tests, scans and pushes every change to `master` using OIDC, with no stored AWS keys.
 
 ```
           my IP only (port 80)
@@ -162,6 +162,34 @@ terraform destroy   # the ALB costs money every hour, so destroy after testing
 | No healthy tasks | Nothing to route to | **503** Service Unavailable |
 | App returns an invalid response | | **502** Bad Gateway |
 
+## CI/CD (GitHub Actions)
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request and every push to `master`.
+
+```
+pull request:  test ──▶ build ARM64 image ──▶ Trivy scan ──▶ stop
+push to master: test ──▶ build ARM64 image ──▶ Trivy scan ──▶ assume AWS role (OIDC) ──▶ push to ECR as <short SHA>
+```
+
+| Choice | Why |
+|---|---|
+| Tests run first (`needs: test`) | Nothing gets built if the tests fail |
+| Native ARM runner (`ubuntu-24.04-arm`) | Builds ARM64 natively, which is much faster than emulating ARM on x86 |
+| `provenance: false`, `sbom: false` | Pushes a single image manifest that ECR can scan (see troubleshooting #5) |
+| Trivy scans **before** pushing | A vulnerable image never reaches the registry |
+| Fails on HIGH or CRITICAL, `ignore-unfixed: true` | Blocks on vulnerabilities that can actually be fixed. Ones with no fix are tracked, not blocking |
+| OIDC instead of access keys | No long-lived AWS credentials stored anywhere. GitHub exchanges a short-lived token for temporary credentials |
+| AWS steps run only on push to `master` | Pull requests can't get AWS access, which matches the role's trust policy |
+| Tag = short commit SHA | Every image traces back to an exact commit, and immutable tags keep that link fixed |
+| Workflow token defaults to `contents: read` | Only the build job gets `id-token: write`, and only because it needs an OIDC token |
+| **Every action pinned to a commit SHA** | Tags can be moved. In March 2026, attackers force-pushed most `aquasecurity/trivy-action` version tags to credential-stealing code. A commit SHA can't be changed |
+| Dependabot for actions, pip and Docker | Keeps the pinned SHAs, Python packages and base image up to date, so pins don't go stale |
+
+### AWS role for GitHub ([`infra/github_oidc.tf`](infra/github_oidc.tf))
+
+- Trusts only GitHub's OIDC provider, only with the `sts.amazonaws.com` audience, and only for **this repository's `master` branch**, matched by its immutable owner and repo IDs.
+- Can push to **this one ECR repository** and nothing else. `ecr:GetAuthorizationToken` has to use `*` because AWS doesn't support scoping it.
+
 ## Security choices
 
 - **OS security updates.** The Dockerfile runs `apt-get upgrade` and then removes the package lists, so each build includes patched base packages without growing the image.
@@ -174,7 +202,7 @@ terraform destroy   # the ALB costs money every hour, so destroy after testing
 
 ## Troubleshooting
 
-Numbers 1 to 4 are faults I caused on purpose to practise diagnosing them. Numbers 5 to 7 are real problems I hit while deploying.
+Numbers 1 to 4 are faults I caused on purpose to practise diagnosing them. Numbers 5 to 9 are real problems I hit while building and deploying.
 
 ### 1. Wrong port mapping
 
@@ -218,10 +246,22 @@ Numbers 1 to 4 are faults I caused on purpose to practise diagnosing them. Numbe
 - **Cause:** The subnet lookup (`aws_subnets` filtered on `default-for-az = true`) found fewer than two subnets, because default subnets had been removed from this account's default VPC. An ALB must span at least two AZs, so that it survives an AZ failure.
 - **Fix:** Checked what the lookup returned with `terraform console` and listed the VPC's subnets with `aws ec2 describe-subnets`. Then I recreated the missing default subnets with `aws ec2 create-default-subnet --availability-zone <az>` in two AZs and re-ran `terraform apply`. Terraform carried on from where it stopped, because the resources created so far were already in state.
 
+### 8. CI blocked a vulnerable dependency
+
+- **Symptom:** The Trivy step failed the pipeline with a HIGH finding: CVE-2026-54283 in `starlette`, where request-form limits could be silently ignored, allowing denial of service.
+- **Cause:** Starlette is the framework FastAPI is built on, so it's a transitive dependency. The pinned `fastapi==0.115.6` held it at a vulnerable version. ECR basic scanning hadn't flagged it, because it only checks OS packages, not Python libraries.
+- **Fix:** Upgraded FastAPI to `0.165.0`, which requires a patched Starlette (`>=1.6.0`). Tests passed and the re-run scan was clean. Lessons: scan application dependencies as well as the OS, and keep Dependabot running so pinned versions don't go stale.
+
+### 9. GitHub Actions couldn't assume the AWS role
+
+- **Symptom:** On `master`, the *Configure AWS credentials (OIDC)* step failed 12 retries with `Not authorized to perform sts:AssumeRoleWithWebIdentity`. The role existed and the secret was correct.
+- **Cause:** The role's trust policy used `StringEquals` on the subject claim `repo:Bigbat3744/cloudops-containers:ref:refs/heads/master`. I checked CloudTrail's `AssumeRoleWithWebIdentity` events to see what GitHub actually sent: `repo:Bigbat3744@<owner-id>/cloudops-containers@<repo-id>:ref:refs/heads/master`. The token includes immutable numeric owner and repo IDs, so the exact match failed.
+- **Fix:** Updated the `sub` condition to the ID-based format and applied it, then confirmed the trust policy in AWS with `aws iam get-role`. The next run assumed the role and pushed to ECR. The ID-based claim is also more secure: a deleted repo recreated under the same name by someone else can't match it. Lesson: when AWS says "not authorized", use CloudTrail to see what was actually presented, and compare that with the policy instead of guessing.
+
 ## What's next
 
 - [x] Push the image to Amazon ECR with Terraform (scan on push)
 - [x] Deploy to ECS Fargate (ARM64), with 2 tasks behind an Application Load Balancer and logs in CloudWatch
 - [ ] Run the failure tests live: stop a task, deploy a bad tag, block the security group
-- [ ] GitHub Actions: run tests, build, scan the image with Trivy, and push to ECR using OIDC
+- [x] GitHub Actions: run tests, build, scan the image with Trivy, and push to ECR using OIDC
 - [ ] Run on Kubernetes locally with kind: Deployment, Service, probes and a rolling update

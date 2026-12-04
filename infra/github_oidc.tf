@@ -20,7 +20,7 @@ data "aws_iam_policy_document" "github_assume" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:Bigbat3744/cloudops-containers:ref:refs/heads/master"]
+      values   = ["repo:Bigbat3744@215596728/cloudops-containers@1471006747:ref:refs/heads/master"]
     }
   }
 }

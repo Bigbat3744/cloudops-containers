@@ -1,6 +1,6 @@
 # cloudops-containers
 
-A small Python (FastAPI) service, containerised with Docker, stored in **Amazon ECR** and deployed to **Amazon ECS Fargate** behind an Application Load Balancer. All AWS infrastructure is defined in Terraform. GitHub Actions tests, scans and pushes every change to `master` using OIDC, with no stored AWS keys.
+A small Python (FastAPI) service, containerised with Docker, stored in **Amazon ECR** and deployed to **Amazon ECS Fargate** behind an Application Load Balancer, and to **Kubernetes** (kind). All AWS infrastructure is defined in Terraform. GitHub Actions tests, scans and pushes every change to `master` using OIDC, with no stored AWS keys.
 
 ```
           my IP only (port 80)
@@ -190,6 +190,71 @@ push to master: test ──▶ build ARM64 image ──▶ Trivy scan ──▶ 
 - Trusts only GitHub's OIDC provider, only with the `sts.amazonaws.com` audience, and only for **this repository's `master` branch**, matched by its immutable owner and repo IDs.
 - Can push to **this one ECR repository** and nothing else. `ecr:GetAuthorizationToken` has to use `*` because AWS doesn't support scoping it.
 
+## Kubernetes (local, with kind)
+
+The same image runs on Kubernetes using the manifests in [`k8s/`](k8s/), tested on a local [kind](https://kind.sigs.k8s.io/) cluster. kind uses the same Kubernetes API as EKS, at no cost.
+
+| Manifest | What it does |
+|---|---|
+| `namespace.yaml` | Isolates the app in its own `cloudops` namespace |
+| `deployment.yaml` | 3 replicas, rolling updates, probes, resource requests and a locked-down security context |
+| `service.yaml` | A stable in-cluster address (`cloudops-containers:80`) that load-balances across ready pods |
+
+| Setting | Why |
+|---|---|
+| `maxSurge: 1`, `maxUnavailable: 0` | An update adds a new pod before removing an old one, so capacity never drops below 3 |
+| Readiness probe on `/health` | Controls whether a pod **gets traffic**. A failing pod is removed from the Service but kept running |
+| Liveness probe on `/health` | Controls whether a pod **gets restarted**. Kubernetes ignores the Dockerfile `HEALTHCHECK` |
+| Requests `50m` CPU and `64Mi` memory, limit `128Mi` memory | The scheduler reserves capacity, and a memory leak gets the container killed instead of the node starved. There's no CPU limit, which avoids throttling |
+| `runAsNonRoot`, `allowPrivilegeEscalation: false`, `capabilities: drop ALL`, `readOnlyRootFilesystem`, `seccompProfile: RuntimeDefault` | The Kubernetes version of the image hardening: no root, no extra Linux privileges, no writes to the container filesystem, and syscall filtering |
+| Versioned tags with `imagePullPolicy: IfNotPresent` | `:latest` would force a pull from a remote registry, which fails for locally loaded images |
+
+### Run it
+
+```bash
+kind create cluster --name cloudops
+docker buildx build --platform linux/arm64 --provenance=false --sbom=false -t cloudops-containers:k8s-1 --load .
+kind load docker-image cloudops-containers:k8s-1 --name cloudops
+
+kubectl apply -f k8s/namespace.yaml
+kubectl apply -f k8s/
+kubectl get pods,endpoints -n cloudops
+
+# Call the Service from inside the cluster. The "host" field (the pod name) changes between requests
+kubectl run curl -n cloudops --rm -it --image=curlimages/curl --restart=Never -- \
+  sh -c 'for i in 1 2 3 4 5 6; do curl -s cloudops-containers/; echo; done'
+
+# Rolling update: change the image tag in deployment.yaml, then
+kubectl apply -f k8s/deployment.yaml
+kubectl rollout status deploy/cloudops-containers -n cloudops
+kubectl rollout history deploy/cloudops-containers -n cloudops
+
+kind delete cluster --name cloudops
+```
+
+`kubectl port-forward` connects to a single pod, so it's for debugging. It doesn't load-balance.
+
+### Failure tests (run live)
+
+| Test | What I did | What happened |
+|---|---|---|
+| Pod deleted | `kubectl delete pod` on one replica | The ReplicaSet created a replacement straight away to get back to 3. Same idea as ECS replacing a stopped task |
+| Bad image tag | `kubectl set image ... app=cloudops-containers:9.9.9` | The new pod went to `ErrImagePull` and then `ImagePullBackOff`. **All 3 old pods kept serving**, because `maxUnavailable: 0`. Unlike ECS's circuit breaker, Kubernetes **did not roll back by itself**. The rollout stalled until I ran `kubectl rollout undo` |
+| Broken readiness probe | Changed the readiness path to `/healthz` | The new pod was `Running` but `0/1` READY, with events showing `Readiness probe failed: ... statuscode: 404`. It was left out of the Service endpoints, so the old pods carried all the traffic. The liveness probe still passed, so it was never restarted. I fixed it by reverting the manifest and re-applying |
+
+**Lessons:**
+- **Readiness and liveness are different.** A broken readiness probe stalls a rollout safely. A broken liveness probe restarts healthy containers in a loop.
+- **`kubectl rollout undo` is the emergency button.** It leaves the YAML in git out of step with the cluster, the same kind of drift as in Terraform. The durable fix is to revert the manifest and re-apply it, so git stays the source of truth (the GitOps approach).
+- **Most kubectl mistakes are a missing namespace or resource.** Commands need *what* (`deploy/name`) and *where* (`-n cloudops`).
+
+| ECS | Kubernetes |
+|---|---|
+| Task definition | Pod template in a Deployment |
+| Task | Pod |
+| Service (desired count) | Deployment (replicas) |
+| ALB with target group health check | Service, with readiness probe |
+| Circuit breaker with automatic rollback | Stalled rollout plus manual `rollout undo` (or a GitOps or progressive delivery tool) |
+
 ## Security choices
 
 - **OS security updates.** The Dockerfile runs `apt-get upgrade` and then removes the package lists, so each build includes patched base packages without growing the image.
@@ -264,4 +329,5 @@ Numbers 1 to 4 are faults I caused on purpose to practise diagnosing them. Numbe
 - [x] Deploy to ECS Fargate (ARM64), with 2 tasks behind an Application Load Balancer and logs in CloudWatch
 - [ ] Run the failure tests live: stop a task, deploy a bad tag, block the security group
 - [x] GitHub Actions: run tests, build, scan the image with Trivy, and push to ECR using OIDC
-- [ ] Run on Kubernetes locally with kind: Deployment, Service, probes and a rolling update
+- [x] Run on Kubernetes locally with kind: Deployment, Service, probes, rolling update and failure tests
+- [ ] Run Kubernetes on AWS (EKS) with the AWS Load Balancer Controller
